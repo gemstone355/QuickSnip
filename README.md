@@ -8,9 +8,16 @@ A small, fast replacement for the Windows Snipping Tool. Press Print Screen, dra
 
 - One `.exe`, about 1.4 MB. Plain C++ and the Win32 API, nothing else to install.
 - Takes over **Print Screen** and starts with Windows.
-- Arrow, box, circle, line, pen and highlighter, with undo and redo.
+- Arrow, box, circle, line, pen, highlighter and a brush eraser that only removes what you rub over, with undo and redo.
+- Reopen the last snip with its drawings still editable.
 - If another program is blocking the clipboard, your snip stays open so you can try again.
 - No account, no ads, no network access.
+
+## Lighter than the one it replaces
+
+![Task Manager: Snipping Tool 32.0 MB, QuickSnip 17.7 MB](task-manager.png)
+
+Both just sitting there: Snipping Tool 32.0 MB, QuickSnip 17.7 MB. (It uses more while it holds your last snip, so you can reopen it.)
 
 ## Install
 
@@ -27,17 +34,22 @@ The app is not code-signed, so Windows may show "Windows protected your PC". Cli
 | Win+Shift+S | Falls back to the built-in Snipping Tool (Windows reserves this one) |
 | Print Screen, then click | Select the whole window under the mouse |
 | Print Screen twice | Copy the full screen |
+| Shift+Print Screen | Reopen the last snip (kept in memory until you take another one or exit) |
 | Ctrl+C, Enter or double-click | Copy |
-| Ctrl+S | Copy and save a PNG to `Pictures\QuickSnip` |
+| Ctrl+S | Copy, then choose where to save it (PNG or JPEG) |
 | Ctrl+Z / Ctrl+Y | Undo / redo |
 | Hold Shift while drawing | Straight lines, perfect squares and circles |
 | Hold Shift as you let go of the selection | Copy right away, skip the toolbar |
 | Mouse wheel | Change thickness |
 | Esc | Cancel |
 
-Tool keys: `A` arrow, `R` box, `E` circle, `L` line, `P` pen, `H` highlighter, `V` move. Colours: `1` to `6`.
+Tool keys: `A` arrow, `R` box, `E` circle, `L` line, `P` pen, `H` highlighter, `X` eraser, `V` move. Colours: `1` to `6`.
 
-Right-click the tray icon to skip the toolbar every time, save every snip as a PNG, turn off starting with Windows, or uninstall.
+Right-click the tray icon to skip the toolbar every time, save every snip as a PNG, choose the folder for that, turn off starting with Windows, or uninstall.
+
+### Task Manager and other admin programs
+
+Windows hides key presses from normal programs while an admin window has the focus, so Print Screen does nothing there. To change that, right-click the tray icon and tick **Work over Task Manager and admin apps** (QuickSnip also offers this the first time you open it). Windows asks for permission once. QuickSnip is then copied to `C:\Program Files\QuickSnip` and started by a scheduled task with admin rights. Untick it to undo this.
 
 ## What it changes on your PC
 

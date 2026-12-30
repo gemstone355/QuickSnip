@@ -22,7 +22,8 @@
 #include <shlobj.h>
 #include <dwmapi.h>
 #include <gdiplus.h>
-#include <atomic>
+#include <sddl.h>
+#include <taskschd.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -51,10 +52,10 @@ static const wchar_t* REG_RUN    = L"Software\\Microsoft\\Windows\\CurrentVersio
 static const wchar_t* REG_KBD    = L"Control Panel\\Keyboard";
 static const wchar_t* VAL_PRTSC  = L"PrintScreenKeyForSnippingEnabled";
 
-enum { WM_APP_SNIP = WM_APP + 1, WM_APP_TRAY, WM_APP_REPLACE, WM_APP_SAVED };
-enum { HK_PRTSC = 1, HK_ESC = 2, HK_COPY = 3 };
-enum { TM_HEALTH = 1, TM_TOAST = 2, TM_OVERLAY_IDLE = 3, TM_TRAYSNIP = 4 };
-enum { ID_SNIP = 100, ID_ADJUST, ID_SAVE, ID_FOLDER, ID_AUTOSTART, ID_EXIT, ID_UNINSTALL };
+enum { WM_APP_SNIP = WM_APP + 1, WM_APP_TRAY, WM_APP_UNUSED, WM_APP_SAVED, WM_APP_TOAST };
+enum { HK_PRTSC = 1, HK_ESC = 2, HK_COPY = 3, HK_LAST = 4 };
+enum { TM_HEALTH = 1, TM_TOAST = 2, TM_OVERLAY_IDLE = 3, TM_TRAYSNIP = 4, TM_ASKADMIN = 5 };
+enum { ID_LAST = 99, ID_SNIP = 100, ID_ADJUST, ID_SAVE, ID_FOLDER, ID_PICKFOLDER, ID_ADMIN, ID_AUTOSTART, ID_EXIT, ID_UNINSTALL };
 
 static const COLORREF ACCENT = RGB(0, 153, 255);
 static const UINT OVERLAY_IDLE_MS = 90 * 1000;       // a forgotten overlay closes itself...
@@ -92,7 +93,9 @@ static HWND g_main, g_overlay, g_toast;
 static HICON g_icon;
 static UINT g_taskbarCreated;
 static bool g_trayOk, g_prtscOk, g_toastInvisibleToCapture;
-static ULONGLONG g_startTick;
+static bool g_admin;                   // running with admin rights from Program Files (see "admin mode")
+static DWORD g_lastTrigger;
+static bool g_relaunchNormal;
 static wchar_t g_exe[MAX_PATH];
 
 static bool g_optEdit = true, g_optSave, g_optAutostart = true;
@@ -113,14 +116,19 @@ static RECT g_hintRc; static bool g_showHint;
 static std::wstring g_toastText;
 
 // ---- drawing tools
-enum Tool { T_MOVE, T_ARROW, T_BOX, T_CIRCLE, T_LINE, T_PEN, T_MARKER, T_COUNT };
+enum Tool { T_MOVE, T_ARROW, T_BOX, T_CIRCLE, T_LINE, T_PEN, T_MARKER, T_ERASER, T_COUNT };
 struct Shape { int tool; COLORREF color; float width; std::vector<Gdiplus::PointF> pts; };
-static std::vector<Shape> g_shapes, g_undone;
+static std::vector<Shape> g_shapes;
+static std::vector<std::vector<Shape>> g_past, g_future;   // undo / redo: what the drawing looked like before each step
+// The previous snip, kept in memory only (never on disk) so it can be reopened with its drawings.
+static struct { Surface shot; std::vector<Shape> shapes; std::vector<std::vector<Shape>> past, future; RECT sel; int vx, vy; } g_lastSnip;
+static bool g_copied;
+static int g_toolBeforeEraser = T_ARROW;
 static Shape g_cur;                     // the one being drawn right now
 static int g_tool = T_ARROW, g_size = 1;
 static int g_colorIx[2] = { 0, 1 };     // [0] normal tools (red), [1] highlighter (yellow)
 static const COLORREF COLORS[] = { RGB(235, 30, 40), RGB(255, 214, 0), RGB(30, 180, 75), RGB(0, 120, 255), RGB(0, 0, 0), RGB(255, 255, 255) };
-static const int NCOLORS = 6, SIZES[] = { 3, 5, 9 };
+static const int NCOLORS = 6, SIZES[] = { 3, 5, 9 }, ERASER_SIZES[] = { 12, 24, 44 };
 
 // ---- toolbar
 enum { B_TOOL = 0, B_COLOR = 20, B_SIZE = 40, B_UNDO, B_REDO, B_SAVE, B_COPY, B_CLOSE };
@@ -139,10 +147,17 @@ static bool regGet(const wchar_t* key, const wchar_t* name, DWORD& out) {
 static void regSet(const wchar_t* key, const wchar_t* name, DWORD v) {
     RegSetKeyValueW(HKEY_CURRENT_USER, key, name, REG_DWORD, &v, sizeof(v));
 }
+static std::wstring regGetStr(const wchar_t* name) {
+    wchar_t buf[1024]; DWORD cb = sizeof(buf);
+    return RegGetValueW(HKEY_CURRENT_USER, REG_APP, name, RRF_RT_REG_SZ, nullptr, buf, &cb) == ERROR_SUCCESS ? buf : L"";
+}
+static void regSetStr(const wchar_t* name, const std::wstring& v) {
+    RegSetKeyValueW(HKEY_CURRENT_USER, REG_APP, name, REG_SZ, v.c_str(), (DWORD)((v.size() + 1) * sizeof(wchar_t)));
+}
 static void loadSettings() {
     DWORD v;
     if (regGet(REG_APP, L"EditAfterSelect", v))  g_optEdit = v != 0;
-    if (regGet(REG_APP, L"Tool", v) && v < T_COUNT)            g_tool = (int)v;
+    if (regGet(REG_APP, L"Tool", v) && v < T_ERASER)           g_tool = (int)v;
     if (regGet(REG_APP, L"Size", v) && v < 3)                  g_size = (int)v;
     if (regGet(REG_APP, L"Color", v) && v < (DWORD)NCOLORS)       g_colorIx[0] = (int)v;
     if (regGet(REG_APP, L"MarkerColor", v) && v < (DWORD)NCOLORS) g_colorIx[1] = (int)v;
@@ -150,8 +165,9 @@ static void loadSettings() {
     if (regGet(REG_APP, L"Autostart", v))        g_optAutostart = v != 0;
     if (regGet(REG_APP, L"HintsLeft", v))        g_hintsLeft = v;
 }
+static bool taskRegister(const std::wstring& exe, const std::wstring& sid, bool atLogon);
 static void applyAutostart() {
-    if (g_optAutostart) {
+    if (g_optAutostart && !g_admin) {         // in admin mode the scheduled task starts us instead
         std::wstring cmd = L"\"" + std::wstring(g_exe) + L"\" /run";
         RegSetKeyValueW(HKEY_CURRENT_USER, REG_RUN, APP, REG_SZ, cmd.c_str(), (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
     } else {
@@ -260,8 +276,15 @@ static LRESULT CALLBACK toastProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
 
 // ---------------------------------------------------------------- saving PNG files (optional)
 
+static bool isFolder(const std::wstring& p) {
+    const DWORD a = p.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(p.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+// The folder you chose in the tray menu; Pictures\QuickSnip until you choose one, or if yours is gone (USB stick...).
 static std::wstring snipFolder() {
-    std::wstring dir;
+    std::wstring dir = regGetStr(L"SaveFolder");
+    if (isFolder(dir)) return dir;
+    dir.clear();
     PWSTR p = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Pictures, KF_FLAG_CREATE, nullptr, &p))) dir = p;
     CoTaskMemFree(p);
@@ -270,36 +293,121 @@ static std::wstring snipFolder() {
     CreateDirectoryW(dir.c_str(), nullptr);
     return dir;
 }
-// Runs on its own thread so writing a big PNG never delays the next snip.
-static void savePng(std::vector<BYTE> dib) {
+static std::wstring snipName() {
+    SYSTEMTIME t; GetLocalTime(&t);
+    wchar_t name[80];
+    swprintf(name, 80, L"Snip %04d-%02d-%02d %02d-%02d-%02d-%03d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    return name;
+}
+static bool writeImage(std::vector<BYTE>& dib, const std::wstring& path) {     // .jpg / .jpeg, otherwise PNG
     static const CLSID png = { 0x557cf406, 0x1a04, 0x11d3, { 0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e } };
-    bool ok = false;
-    std::wstring dir = snipFolder();
-    if (!dir.empty()) {
-        SYSTEMTIME t; GetLocalTime(&t);
-        wchar_t name[80];
-        swprintf(name, 80, L"\\Snip %04d-%02d-%02d %02d-%02d-%02d-%03d.png",
-                 t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
-        BITMAPINFO* bi = (BITMAPINFO*)dib.data();
-        Gdiplus::Bitmap b(bi, dib.data() + sizeof(BITMAPINFOHEADER));
-        ok = b.GetLastStatus() == Gdiplus::Ok && b.Save((dir + name).c_str(), &png, nullptr) == Gdiplus::Ok;
+    static const CLSID jpg = { 0x557cf401, 0x1a04, 0x11d3, { 0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e } };
+    static const GUID quality = { 0x1d5be4b5, 0xfa4a, 0x452d, { 0x9c, 0xdd, 0x5d, 0xb3, 0x51, 0x05, 0xe7, 0xeb } };
+    const size_t dot = path.find_last_of(L'.');
+    const std::wstring ext = dot == std::wstring::npos ? L"" : path.substr(dot);
+    const bool isJpg = !_wcsicmp(ext.c_str(), L".jpg") || !_wcsicmp(ext.c_str(), L".jpeg");
+    ULONG q = 95;
+    Gdiplus::EncoderParameters ep; ep.Count = 1;
+    ep.Parameter[0].Guid = quality; ep.Parameter[0].NumberOfValues = 1;
+    ep.Parameter[0].Type = Gdiplus::EncoderParameterValueTypeLong; ep.Parameter[0].Value = &q;
+    Gdiplus::Bitmap b((BITMAPINFO*)dib.data(), dib.data() + sizeof(BITMAPINFOHEADER));
+    return b.GetLastStatus() == Gdiplus::Ok && b.Save(path.c_str(), isJpg ? &jpg : &png, isJpg ? &ep : nullptr) == Gdiplus::Ok;
+}
+// Helper threads may not touch windows of the main thread, so they mail it the text to show.
+static void postToast(const std::wstring& t, UINT ms) {
+    std::wstring* p = new std::wstring(t);
+    if (!PostMessageW(g_main, WM_APP_TOAST, ms, (LPARAM)p)) delete p;
+}
+static std::wstring shortPath(const std::wstring& p) { return p.size() <= 70 ? p : p.substr(0, 25) + L"..." + p.substr(p.size() - 42); }
+
+// Runs on its own thread so writing a big PNG never delays the next snip.
+static void autoSave(std::vector<BYTE> dib) {
+    const std::wstring dir = snipFolder();
+    if (!dir.empty() && writeImage(dib, dir + L"\\" + snipName() + L".png")) postToast(L"Copied and saved to  " + shortPath(dir), 1800);
+    else postToast(L"Copied, but the file could not be saved to  " + shortPath(dir), 4000);
+}
+// The normal Windows "Save as" / "Select folder" window. Returns "" when cancelled.
+static std::wstring fileDialog(bool pickFolder, const std::wstring& startIn, bool& failed) {
+    std::wstring result;
+    failed = true;
+    POINT c; GetCursorPos(&c);
+    HWND owner = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"Static", APP, WS_POPUP | WS_VISIBLE, c.x, c.y, 0, 0, nullptr, nullptr, g_inst, nullptr);
+    SetForegroundWindow(owner);               // so the dialog opens in front
+    IFileDialog* d = nullptr;
+    if (SUCCEEDED(CoCreateInstance(pickFolder ? CLSID_FileOpenDialog : CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d)))) {
+        DWORD o = 0; d->GetOptions(&o);
+        o |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | (pickFolder ? FOS_PICKFOLDERS : FOS_OVERWRITEPROMPT);
+        d->SetOptions(o);
+        IShellItem* dir = nullptr;
+        if (SUCCEEDED(SHCreateItemFromParsingName(startIn.c_str(), nullptr, IID_PPV_ARGS(&dir)))) { d->SetFolder(dir); dir->Release(); }
+        if (!pickFolder) {
+            static const COMDLG_FILTERSPEC types[] = { { L"PNG image", L"*.png" }, { L"JPEG image", L"*.jpg;*.jpeg" } };
+            d->SetFileTypes(2, types); d->SetFileTypeIndex(1); d->SetDefaultExtension(L"png");
+            d->SetFileName(snipName().c_str());
+        }
+        d->SetTitle(pickFolder ? L"Choose where QuickSnip saves snips" : L"Save snip");
+        const HRESULT hr = d->Show(owner);
+        failed = FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        IShellItem* it = nullptr;
+        if (SUCCEEDED(hr) && SUCCEEDED(d->GetResult(&it))) {
+            PWSTR p = nullptr;
+            if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &p))) result = p;
+            CoTaskMemFree(p); it->Release();
+        }
+        d->Release();
     }
-    PostMessageW(g_main, WM_APP_SAVED, ok, 0);
+    DestroyWindow(owner);
+    return result;
+}
+// Ctrl+S / the save button: ask where. Starts in the folder used last time.
+static void saveAs(std::vector<BYTE> dib) {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    std::wstring start = regGetStr(L"LastSaveAs");
+    if (!isFolder(start)) start = snipFolder();
+    bool failed;
+    const std::wstring path = fileDialog(false, start, failed);
+    if (failed) postToast(L"Copied, but Windows could not open the Save window", 4000);
+    else if (path.empty()) postToast(L"Copied, not saved", 1500);
+    else if (writeImage(dib, path)) {
+        regSetStr(L"LastSaveAs", path.substr(0, path.find_last_of(L'\\') + 1));
+        postToast(L"Saved  " + shortPath(path), 2200);
+    } else postToast(L"Copied, but could not save  " + shortPath(path), 4000);
+    CoUninitialize();
+}
+static void pickFolder() {                    // tray menu: the folder for "save every snip"
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool failed;
+    const std::wstring dir = fileDialog(true, snipFolder(), failed);
+    if (!dir.empty()) {
+        regSetStr(L"SaveFolder", dir); regSetStr(L"LastSaveAs", dir);
+        postToast(L"Snips will be saved to  " + shortPath(dir), 2500);
+    }
+    CoUninitialize();
 }
 
 // ---------------------------------------------------------------- finishing a snip
 
-static void closeOverlay() {
+static void closeOverlay(bool keepFocus = false) {
     if (g_mode == Mode::Closed) return;
+    const bool keep = g_copied || g_mode >= Mode::Edit || g_dragFromEdit;      // a snip that was only cancelled is not worth keeping
     g_mode = Mode::Closed;                    // first, so nothing below can re-enter
     UnregisterHotKey(g_main, HK_ESC);
     UnregisterHotKey(g_main, HK_COPY);        // give Ctrl+C back to everyone else
     KillTimer(g_overlay, TM_OVERLAY_IDLE);
     if (GetCapture() == g_overlay) ReleaseCapture();
-    if (GetForegroundWindow() == g_overlay && IsWindow(g_prevFg)) SetForegroundWindow(g_prevFg);
+    if (keepFocus) SetForegroundWindow(g_main);     // a Save window is about to open
+    else if (GetForegroundWindow() == g_overlay && IsWindow(g_prevFg)) SetForegroundWindow(g_prevFg);
     ShowWindow(g_overlay, SW_HIDE);
+    if (keep) {
+        g_lastSnip.shot.destroy();
+        g_lastSnip.shot = g_shot; g_shot = Surface();         // hand the picture over instead of copying it
+        g_lastSnip.shapes.swap(g_shapes); g_lastSnip.past.swap(g_past); g_lastSnip.future.swap(g_future);
+        g_lastSnip.sel = g_dragFromEdit ? g_grabSel : g_sel;
+        g_lastSnip.vx = g_vx; g_lastSnip.vy = g_vy;
+    }
+    g_copied = false;
     g_shot.destroy(); g_dim.destroy(); g_back.destroy(); g_edit.destroy();
-    g_windows.clear(); g_shapes.clear(); g_undone.clear(); g_cur.pts.clear(); g_btns.clear();
+    g_windows.clear(); g_shapes.clear(); g_past.clear(); g_future.clear(); g_cur.pts.clear(); g_btns.clear();
     g_hot = g_pressed = -1; g_dragFromEdit = false;
     if (g_font) { DeleteObject(g_font); g_font = nullptr; }
     g_hasSel = false;
@@ -322,7 +430,7 @@ static void setMode(Mode m);
 static void setSel(const RECT& r);
 static void commitShape();
 
-static void finishSnip(RECT r, bool forceSave) {
+static void finishSnip(RECT r, bool askWhere) {
     if (g_mode == Mode::Closed) return;
     if (g_mode == Mode::Draw) commitShape();  // Ctrl+C in the middle of a stroke keeps the stroke
     r = clampToShot(r);
@@ -346,7 +454,7 @@ static void finishSnip(RECT r, bool forceSave) {
         for (int x = 0; x < w; x++, s += 4, d += 3) { d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; }
         for (size_t x = (size_t)w * 3; x < stride; x++) *d++ = 0;
     }
-    const bool save = g_optSave || forceSave;
+    const bool save = g_optSave || askWhere;
     std::vector<BYTE> copy;
     if (save) copy.assign(p, p + total);
     GlobalUnlock(mem);
@@ -359,16 +467,17 @@ static void finishSnip(RECT r, bool forceSave) {
         showToast(L"Another program is blocking the clipboard. Press Ctrl+C again.", 4000);
         return;
     }
-    closeOverlay();
-    showToast((save ? L"Copied and saved  " : L"Copied  ") + std::to_wstring(w) + L" \u00D7 " + std::to_wstring(h), 1100);
-    if (save) std::thread(savePng, std::move(copy)).detach();
+    g_sel = r; g_copied = true; g_dragFromEdit = false;
+    closeOverlay(askWhere);
+    showToast(L"Copied  " + std::to_wstring(w) + L" \u00D7 " + std::to_wstring(h), 1100);
+    if (save) std::thread(askWhere ? saveAs : autoSave, std::move(copy)).detach();
 }
 
 // ---------------------------------------------------------------- shapes
 
-static bool freehand(int tool) { return tool == T_PEN || tool == T_MARKER; }
+static bool freehand(int tool) { return tool == T_PEN || tool == T_MARKER || tool == T_ERASER; }
 static float headLen(float w) { return w * 3.4f + 10.0f; }
-static float shapeWidth(int tool) { return (float)S(SIZES[g_size]) * (tool == T_MARKER ? 4.0f : 1.0f); }
+static float shapeWidth(int tool) { if (tool == T_ERASER) return (float)S(ERASER_SIZES[g_size]); return (float)S(SIZES[g_size]) * (tool == T_MARKER ? 4.0f : 1.0f); }
 static COLORREF toolColor(int tool) { return COLORS[g_colorIx[tool == T_MARKER]]; }
 
 typedef Gdiplus::PointF Pt;
@@ -450,6 +559,20 @@ struct Painter {
             return std::sqrt(ox * ox + oy * oy) + std::min(std::max(ax, ay), 0.0f) - rad;
         });
     }
+    // Eraser: brings the untouched screenshot back wherever the brush went. Returns whether anything changed.
+    bool restore(Surface& dst, const Surface& original) {
+        bool changed = false;
+        for (int y = rc.top; y < rc.bottom; y++) {
+            const BYTE* m = &cov[(size_t)(y - rc.top) * w];
+            BYTE* d = (BYTE*)(dst.px + (size_t)y * dst.w + rc.left);
+            const BYTE* o = (const BYTE*)(original.px + (size_t)y * original.w + rc.left);
+            for (int x = 0; x < w; x++, d += 4, o += 4) if (m[x]) for (int i = 0; i < 3; i++) if (d[i] != o[i]) {
+                d[i] = (BYTE)((d[i] * (255 - m[x]) + o[i] * m[x] + 127) / 255);
+                changed = true;
+            }
+        }
+        return changed;
+    }
     void blend(Surface& dst, COLORREF c, int alpha = 255) {
         const int cr = GetRValue(c), cg = GetGValue(c), cb = GetBValue(c);
         for (int y = rc.top; y < rc.bottom; y++) {
@@ -477,11 +600,11 @@ static void arrowParts(Painter& p, Pt a, Pt b, float w) {
     if (len > hl) p.line(a, Pt(b.X - dx * hl * 0.7f, b.Y - dy * hl * 0.7f), w);
 }
 static RECT ptsBounds(const Shape& s, size_t first);
-static void drawShape(Surface& dst, const Shape& s, RECT clip) {
-    if (s.pts.size() < 2) return;
+static bool drawShape(Surface& dst, const Shape& s, RECT clip) {
+    if (s.pts.size() < 2) return false;
     GdiFlush();
     Painter& p = g_paint;
-    if (!p.begin(ptsBounds(s, 0), clampToShot(clip))) return;
+    if (!p.begin(ptsBounds(s, 0), clampToShot(clip))) return false;
     const Pt a = s.pts.front(), b = s.pts.back();
     const float w = s.width;
     switch (s.tool) {
@@ -507,7 +630,9 @@ static void drawShape(Surface& dst, const Shape& s, RECT clip) {
         }
         p.line(from, v.back(), w);
     } }
+    if (s.tool == T_ERASER) return p.restore(dst, g_shot);
     p.blend(dst, s.color, s.tool == T_MARKER ? 105 : 255);
+    return true;
 }
 static RECT ptsBounds(const Shape& s, size_t first) {
     float l = 1e9f, t = 1e9f, r = -1e9f, b = -1e9f;
@@ -531,24 +656,35 @@ static bool ensureEdit() {
     BitBlt(g_edit.dc, 0, 0, g_shot.w, g_shot.h, g_shot.dc, 0, 0, SRCCOPY);
     return true;
 }
-static void bake(const Shape& s) { drawShape(g_edit, s, RECT{ 0, 0, g_edit.w, g_edit.h }); }
+static bool bake(const Shape& s) { return drawShape(g_edit, s, RECT{ 0, 0, g_edit.w, g_edit.h }); }
+static void remember() {                      // call before every change to the drawing
+    g_past.push_back(g_shapes); g_future.clear();
+    if (g_past.size() > 200) g_past.erase(g_past.begin());
+}
+static void redrawAll() {                     // rebuild the picture from the untouched screenshot
+    if (!ensureEdit()) return;
+    BitBlt(g_edit.dc, 0, 0, g_shot.w, g_shot.h, g_shot.dc, 0, 0, SRCCOPY);
+    for (const Shape& s : g_shapes) bake(s);
+    InvalidateRect(g_overlay, &g_sel, FALSE); invalidateBar();
+}
 static void commitShape() {
     Shape s = std::move(g_cur); g_cur.pts.clear();
     if (s.pts.size() < 2 || !ensureEdit()) { invalidateShape(s); return; }
-    bake(s); invalidateShape(s); invalidateBar();
-    g_shapes.push_back(std::move(s)); g_undone.clear();
+    const bool changed = bake(s);
+    invalidateShape(s);
+    if (!changed) return;                     // the eraser touched no drawing: nothing to undo later
+    remember(); invalidateBar();
+    g_shapes.push_back(std::move(s));
 }
 static void undo() {
-    if (g_shapes.empty()) return;
-    invalidateShape(g_shapes.back()); invalidateBar();
-    g_undone.push_back(std::move(g_shapes.back())); g_shapes.pop_back();
-    BitBlt(g_edit.dc, 0, 0, g_shot.w, g_shot.h, g_shot.dc, 0, 0, SRCCOPY);
-    for (const Shape& s : g_shapes) bake(s);
+    if (g_past.empty()) return;
+    g_future.push_back(std::move(g_shapes)); g_shapes = std::move(g_past.back()); g_past.pop_back();
+    redrawAll();
 }
 static void redo() {
-    if (g_undone.empty()) return;
-    g_shapes.push_back(std::move(g_undone.back())); g_undone.pop_back();
-    bake(g_shapes.back()); invalidateShape(g_shapes.back()); invalidateBar();
+    if (g_future.empty()) return;
+    g_past.push_back(std::move(g_shapes)); g_shapes = std::move(g_future.back()); g_future.pop_back();
+    redrawAll();
 }
 static void extendShape(POINT p, bool shift) {
     if (g_cur.pts.empty()) return;
@@ -652,7 +788,7 @@ static int buttonAt(POINT p) {                // -1 = not on the bar, -2 = on th
     return -2;
 }
 static const wchar_t* tipText(int id) {
-    static const wchar_t* tools[] = { L"Move the box  (V)", L"Arrow  (A)", L"Box  (R)", L"Circle  (E)", L"Line  (L)", L"Pen  (P)", L"Highlighter  (H)" };
+    static const wchar_t* tools[] = { L"Move the box  (V)", L"Arrow  (A)", L"Box  (R)", L"Circle  (E)", L"Line  (L)", L"Pen  (P)", L"Highlighter  (H)", L"Eraser  (X)" };
     static const wchar_t* colors[] = { L"Red  (1)", L"Yellow  (2)", L"Green  (3)", L"Blue  (4)", L"Black  (5)", L"White  (6)" };
     if (id >= 0 && id < T_COUNT) return tools[id];
     if (id >= B_COLOR && id < B_COLOR + NCOLORS) return colors[id - B_COLOR];
@@ -660,7 +796,7 @@ static const wchar_t* tipText(int id) {
     case B_SIZE: return L"Thickness  (mouse wheel)";
     case B_UNDO: return L"Undo  (Ctrl+Z)";
     case B_REDO: return L"Redo  (Ctrl+Y)";
-    case B_SAVE: return L"Copy + save as PNG  (Ctrl+S)";
+    case B_SAVE: return L"Save as...  (Ctrl+S)";
     case B_COPY: return L"Copy  (Ctrl+C or Enter)";
     case B_CLOSE: return L"Cancel  (Esc)";
     }
@@ -716,6 +852,10 @@ static void drawIcon(int id, RECT rc, COLORREF c, COLORREF dim) {
         p.begin(rc, all); p.line(P(4.5f, 21), P(19.5f, 21), 4 * k); p.blend(g_back, toolColor(T_MARKER));
         return;
     }
+    case T_ERASER:
+        L({ P(3.5f, 14.5f), P(13.5f, 4.5f), P(20, 11), P(11.5f, 19.5f), P(8.5f, 19.5f) }, true);
+        L({ P(8.5f, 9.5f), P(15, 16) }); L({ P(11.5f, 20), P(20.5f, 20) });
+        break;
     case B_SIZE: {                            // three line weights, the active one bright
         const float y[3] = { 4.5f, 11, 19 }, t[3] = { 1.5f, 3, 6 };
         for (int i = 0; i < 3; i++) {
@@ -761,7 +901,7 @@ static void drawBar() {
             DrawTextW(g_back.dc, L"Copy", -1, &t, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             SelectObject(g_back.dc, of);
         } else {
-            const bool off = (b.id == B_UNDO && g_shapes.empty()) || (b.id == B_REDO && g_undone.empty());
+            const bool off = (b.id == B_UNDO && g_past.empty()) || (b.id == B_REDO && g_future.empty());
             drawIcon(b.id, b.rc, off ? grey : white, grey);
         }
     }
@@ -860,7 +1000,7 @@ static RECT windowAt(POINT p) {
     return monitorRectAt(p);
 }
 
-static void openOverlay() {
+static void openOverlay(bool last = false) {     // last = show the previous snip again instead of taking a new one
     if (IsWindowVisible(g_toast)) {
         hideToast();
         // Old Windows versions can't exclude the toast from captures: wait until it is really gone.
@@ -870,8 +1010,23 @@ static void openOverlay() {
     g_vx = GetSystemMetrics(SM_XVIRTUALSCREEN); g_vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     const int w = GetSystemMetrics(SM_CXVIRTUALSCREEN), h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
 
-    bool ok = g_shot.create(w, h) && g_dim.create(w, h) && g_back.create(w, h);
-    if (ok) {
+    if (last) {
+        if (!g_lastSnip.shot.px) { showToast(L"There is no earlier snip yet", 2000); return; }
+        if (g_lastSnip.shot.w != w || g_lastSnip.shot.h != h || g_lastSnip.vx != g_vx || g_lastSnip.vy != g_vy) {
+            showToast(L"Your monitors changed since the last snip, so it can't be shown again", 3500);
+            return;
+        }
+        if (!g_dim.create(w, h) || !g_back.create(w, h)) {
+            g_dim.destroy(); g_back.destroy();
+            showToast(L"Not enough memory to reopen the last snip", 2500);
+            return;
+        }
+        g_shot = g_lastSnip.shot; g_lastSnip.shot = Surface();
+        g_shapes.swap(g_lastSnip.shapes); g_past.swap(g_lastSnip.past); g_future.swap(g_lastSnip.future);
+        g_lastSnip.shapes.clear(); g_lastSnip.past.clear(); g_lastSnip.future.clear();
+    }
+    bool ok = last || (g_shot.create(w, h) && g_dim.create(w, h) && g_back.create(w, h));
+    if (ok && !last) {
         HDC scr = GetDC(nullptr);
         ok = scr && BitBlt(g_shot.dc, 0, 0, w, h, scr, g_vx, g_vy, SRCCOPY);
         if (scr) ReleaseDC(nullptr, scr);
@@ -887,16 +1042,18 @@ static void openOverlay() {
     const DWORD* src = g_shot.px; DWORD* dst = g_dim.px;
     for (size_t i = 0; i < n; i++) dst[i] = ((src[i] >> 1) & 0x7F7F7F) + ((src[i] >> 3) & 0x1F1F1F);
 
-    EnumWindows(collectWindow, 0);
+    if (!last) EnumWindows(collectWindow, 0);
     POINT scrPt; GetCursorPos(&scrPt);
     g_scale = dpiAt(scrPt);
     g_font = makeFont(g_scale);
     g_prevFg = GetForegroundWindow();
+    if (g_tool == T_ERASER) g_tool = g_toolBeforeEraser;
     g_mode = Mode::Hover; g_moved = false;
     POINT c = cursorInOverlay();
-    g_sel = windowAt(c); g_hasSel = true;
+    g_sel = last ? g_lastSnip.sel : windowAt(c); g_hasSel = true;
+    if (last) { g_mode = Mode::Edit; g_hot = -1; layoutBar(); if (!g_shapes.empty()) redrawAll(); }
 
-    g_showHint = g_hintsLeft > 0;
+    g_showHint = g_hintsLeft > 0 && !last;
     if (g_showHint) {
         regSet(REG_APP, L"HintsLeft", --g_hintsLeft);
         RECT m = monitorRectAt(c); g_hintRc = textBox(HINT);
@@ -922,10 +1079,19 @@ static void openOverlay() {
     RedrawWindow(g_overlay, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
     DwmSetWindowAttribute(g_overlay, DWMWA_CLOAK, &off, sizeof(off));
 
-    SetTimer(g_overlay, TM_OVERLAY_IDLE, OVERLAY_IDLE_MS, nullptr);
+    SetTimer(g_overlay, TM_OVERLAY_IDLE, last ? EDITOR_IDLE_MS : OVERLAY_IDLE_MS, nullptr);
+}
+static void reopenLast() {
+    if (g_mode == Mode::Hover) closeOverlay();                // pressed Print Screen first? switch over
+    if (g_mode == Mode::Closed) openOverlay(true);
 }
 
-static void onTrigger() {
+static void onTrigger(bool fromKey) {
+    if (fromKey) {                            // a held key repeats every ~30 ms: only the first one counts
+        const DWORD now = (DWORD)GetMessageTime(), gap = now - g_lastTrigger;   // when the key was pressed, not when we got to it
+        g_lastTrigger = now;
+        if (gap < 120 && g_mode != Mode::Closed) return;
+    }
     if (g_mode == Mode::Closed) { openOverlay(); return; }
     if (g_mode == Mode::Hover) finishSnip(monitorRectAt(cursorInOverlay()), false);
     else if (g_mode == Mode::Edit) finishSnip(g_sel, false);
@@ -942,6 +1108,26 @@ static int hitTest(POINT p) {
     if (p.y <= g_sel.top + in) hit |= HIT_T; else if (p.y >= g_sel.bottom - in) hit |= HIT_B;
     return hit ? hit : HIT_INSIDE;
 }
+static HCURSOR eraserCursor() {               // a circle as big as the brush; it inverts what is under it, so it shows on any colour
+    static HCURSOR c = nullptr; static int made = 0;
+    const int dia = (int)shapeWidth(T_ERASER);
+    if (c && made == dia) return c;
+    const int n = dia + 5, row = ((n + 15) / 16) * 2;
+    std::vector<BYTE> bits((size_t)row * n * 2, 0);           // top half: keep the screen, bottom half: flip these pixels
+    std::fill(bits.begin(), bits.begin() + (size_t)row * n, 0xFF);
+    for (int y = 0; y < n; y++) for (int x = 0; x < n; x++) {
+        const float dx = (float)(x - n / 2), dy = (float)(y - n / 2);
+        if (std::fabs(std::sqrt(dx * dx + dy * dy) - dia / 2.0f) < 0.8f) bits[(size_t)(y + n) * row + x / 8] |= 0x80 >> (x % 8);
+    }
+    ICONINFO ii = {}; ii.fIcon = FALSE; ii.xHotspot = ii.yHotspot = n / 2;
+    ii.hbmMask = CreateBitmap(n, n * 2, 1, 1, bits.data());
+    HCURSOR fresh = ii.hbmMask ? (HCURSOR)CreateIconIndirect(&ii) : nullptr;
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+    if (!fresh) return LoadCursorW(nullptr, IDC_CROSS);
+    if (c) { SetCursor(fresh); DestroyCursor(c); }
+    c = fresh; made = dia;
+    return c;
+}
 static void updateCursor() {
     LPCWSTR id = IDC_CROSS;
     const POINT p = cursorInOverlay();
@@ -954,6 +1140,7 @@ static void updateCursor() {
     else if (hit == (HIT_R | HIT_T) || hit == (HIT_L | HIT_B)) id = IDC_SIZENESW;
     else if (hit & (HIT_L | HIT_R)) id = IDC_SIZEWE;
     else if (hit & (HIT_T | HIT_B)) id = IDC_SIZENS;
+    if (id == IDC_CROSS && g_tool == T_ERASER && (g_mode == Mode::Edit || g_mode == Mode::Draw) && PtInRect(&g_sel, p)) { SetCursor(eraserCursor()); return; }
     SetCursor(LoadCursorW(nullptr, id));
 }
 static void moveSelBy(RECT from, int dx, int dy) {
@@ -976,9 +1163,15 @@ static void selectionDone(const RECT& r, bool shift) {
     setSel(r); enterEditor();
 }
 
-static void pickTool(int t)  { g_tool = t; regSet(REG_APP, L"Tool", t); invalidateBar(); updateCursor(); }
-static void pickSize(int i)  { g_size = std::max(0, std::min(2, i)); regSet(REG_APP, L"Size", g_size); invalidateBar(); }
+static void pickTool(int t)  {
+    if (t == T_ERASER && g_tool != T_ERASER) g_toolBeforeEraser = g_tool;
+    g_tool = t;
+    if (t != T_ERASER) regSet(REG_APP, L"Tool", t);       // a new snip never starts with the eraser
+    invalidateBar(); updateCursor();
+}
+static void pickSize(int i)  { g_size = std::max(0, std::min(2, i)); regSet(REG_APP, L"Size", g_size); invalidateBar(); updateCursor(); }
 static void pickColor(int i) {
+    if (g_tool == T_ERASER) pickTool(g_toolBeforeEraser);  // choosing a colour means you want to draw again
     const bool m = g_tool == T_MARKER;
     g_colorIx[m] = i; regSet(REG_APP, m ? L"MarkerColor" : L"Color", i); invalidateBar();
 }
@@ -1006,6 +1199,10 @@ static void onMouseDown(POINT p) {
             g_cur.tool = g_tool; g_cur.color = toolColor(g_tool); g_cur.width = shapeWidth(g_tool);
             g_cur.pts.assign(1, Gdiplus::PointF((float)p.x, (float)p.y));
             g_moved = false; g_mode = Mode::Draw;
+            if (g_tool == T_ERASER) {         // a plain click already rubs out one spot
+                g_cur.pts.push_back(Gdiplus::PointF((float)p.x, (float)p.y));
+                g_moved = true; invalidateShape(g_cur);
+            }
             SetCapture(g_overlay);
             return;
         }
@@ -1069,6 +1266,7 @@ static void onMouseUp(POINT p, bool shift) {
         ReleaseCapture();
         if (id >= 0 && buttonAt(p) == id) pressButton(id);
     } else if (g_mode == Mode::Move || g_mode == Mode::Resize) {
+        onMouseMove(p, shift);                // end exactly where the button was let go
         g_clickedBox = p.x == g_grabPt.x && p.y == g_grabPt.y;
         g_mode = Mode::Edit;
         ReleaseCapture();
@@ -1089,6 +1287,7 @@ static void onKey(WPARAM vk) {
     const auto held = [](int k) { return (GetKeyState(k) & 0x8000) || isDown(k); };
     const bool ctrl = held(VK_CONTROL), shift = held(VK_SHIFT), edit = g_mode == Mode::Edit;
     if (vk == VK_ESCAPE) { escape(); return; }
+    if (vk == VK_BACK && g_mode == Mode::Hover) { reopenLast(); return; }
     if (ctrl && (vk == 'C' || vk == VK_INSERT)) { copyNow(); return; }
     if (vk == VK_RETURN) {
         if (g_mode >= Mode::Edit) finishSnip(g_sel, false);
@@ -1110,6 +1309,7 @@ static void onKey(WPARAM vk) {
     case 'L': pickTool(T_LINE); return;
     case 'P': pickTool(T_PEN); return;
     case 'H': pickTool(T_MARKER); return;
+    case 'X': pickTool(T_ERASER); return;
     }
     if (vk >= '1' && vk < (WPARAM)('1' + NCOLORS)) { pickColor((int)vk - '1'); return; }
     int dx = (vk == VK_RIGHT) - (vk == VK_LEFT), dy = (vk == VK_DOWN) - (vk == VK_UP);
@@ -1155,7 +1355,7 @@ static LRESULT CALLBACK overlayProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDOWN:   if (open) onMouseDown(p); return 0;
     case WM_MOUSEMOVE:     if (open) onMouseMove(p, shift); return 0;
     case WM_LBUTTONUP:     if (open) onMouseUp(p, shift); return 0;
-    case WM_RBUTTONUP:     if (g_shapes.empty() && g_mode != Mode::Draw) closeOverlay(); return 0;   // never throw drawings away by accident
+    case WM_RBUTTONUP:     if (g_shapes.empty() && g_past.empty() && g_mode != Mode::Draw) closeOverlay(); return 0;   // never throw drawings away by accident
     case WM_MOUSEWHEEL:    if (g_mode == Mode::Edit) pickSize(g_size + (GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 1 : -1)); return 0;
     case WM_KEYDOWN:       if (open) onKey(wp); return 0;
     case WM_SYSKEYDOWN:    if (wp == VK_F4) { closeOverlay(); return 0; } break;
@@ -1170,6 +1370,138 @@ static LRESULT CALLBACK overlayProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_DPICHANGED:    return 0;
     }
     return DefWindowProcW(h, m, wp, lp);
+}
+
+// ---------------------------------------------------------------- admin mode (optional)
+// Windows does not let a normal program see key presses while an admin window (Task Manager, installers...)
+// has the focus. The only honest way around that is to run with admin rights too. If you tick the option:
+//   - Windows asks for your permission once (the UAC window)
+//   - the exe is copied to Program Files, where other programs cannot swap it for something nasty
+//   - a scheduled task named "QuickSnip" starts it at sign-in with admin rights
+// Unticking it removes the task again.
+
+static bool isElevated() {
+    HANDLE t; TOKEN_ELEVATION e = {}; DWORD cb = 0;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)) return false;
+    GetTokenInformation(t, TokenElevation, &e, sizeof(e), &cb);
+    CloseHandle(t);
+    return e.TokenIsElevated != 0;
+}
+static std::wstring mySid() {
+    HANDLE t; std::wstring s; BYTE buf[256]; DWORD cb = 0; PWSTR p = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)) return s;
+    if (GetTokenInformation(t, TokenUser, buf, sizeof(buf), &cb) && ConvertSidToStringSidW(((TOKEN_USER*)buf)->User.Sid, &p)) { s = p; LocalFree(p); }
+    CloseHandle(t);
+    return s;
+}
+static std::wstring adminExe(bool create = false) {
+    PWSTR p = nullptr; std::wstring s;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &p))) s = p;
+    CoTaskMemFree(p);
+    if (s.empty()) return s;
+    s += L"\\QuickSnip";
+    if (create) CreateDirectoryW(s.c_str(), nullptr);
+    return s + L"\\QuickSnip.exe";
+}
+static HRESULT g_taskError = S_OK;            // last answer from the Task Scheduler, shown if something fails
+static std::wstring hex(HRESULT h) { wchar_t b[16]; swprintf(b, 16, L"%08lX", (unsigned long)h); return b; }
+template <class F> static bool withTasks(F f) {               // opens the Task Scheduler's main folder
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool ok = false;
+    ITaskService* sv = nullptr; ITaskFolder* root = nullptr;
+    VARIANT none; VariantInit(&none);
+    if (SUCCEEDED(CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER, IID_ITaskService, (void**)&sv)) &&
+        SUCCEEDED(sv->Connect(none, none, none, none))) {
+        BSTR path = SysAllocString(L"\\");
+        if (SUCCEEDED(sv->GetFolder(path, &root))) { ok = f(root); root->Release(); }
+        SysFreeString(path);
+    }
+    if (sv) sv->Release();
+    if (SUCCEEDED(init)) CoUninitialize();
+    return ok;
+}
+static bool taskRegister(const std::wstring& exe, const std::wstring& sid, bool atLogon) {
+    std::wstring x; for (wchar_t c : exe) { if (c == L'&') x += L"&amp;"; else x += c; }
+    const std::wstring xml =
+        L"<?xml version=\"1.0\"?><Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">"
+        L"<RegistrationInfo><Description>Starts the QuickSnip screenshot tool with admin rights, so Print Screen also works over Task Manager.</Description></RegistrationInfo>"
+        L"<Triggers><LogonTrigger><Enabled>" + std::wstring(atLogon ? L"true" : L"false") + L"</Enabled><UserId>" + sid + L"</UserId></LogonTrigger></Triggers>"
+        L"<Principals><Principal id=\"Author\"><UserId>" + sid + L"</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>"
+        L"<Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"
+        L"<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled>"
+        L"<ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority></Settings>"
+        L"<Actions Context=\"Author\"><Exec><Command>" + x + L"</Command><Arguments>/run</Arguments></Exec></Actions></Task>";
+    return withTasks([&](ITaskFolder* root) {
+        VARIANT none; VariantInit(&none);
+        BSTR n = SysAllocString(APP), b = SysAllocString(xml.c_str());
+        IRegisteredTask* t = nullptr;
+        const HRESULT hr = root->RegisterTask(n, b, TASK_CREATE_OR_UPDATE, none, none, TASK_LOGON_INTERACTIVE_TOKEN, none, &t);
+        if (t) t->Release();
+        SysFreeString(n); SysFreeString(b);
+        g_taskError = hr;
+        return SUCCEEDED(hr);
+    });
+}
+static bool taskRun() {
+    return withTasks([](ITaskFolder* root) {
+        VARIANT none; VariantInit(&none);
+        BSTR n = SysAllocString(APP);
+        IRegisteredTask* t = nullptr; IRunningTask* rt = nullptr; bool ok = false;
+        if (SUCCEEDED(root->GetTask(n, &t))) { g_taskError = t->Run(none, &rt); ok = SUCCEEDED(g_taskError); if (rt) rt->Release(); t->Release(); }
+        SysFreeString(n);
+        return ok;
+    });
+}
+static bool taskDelete() {
+    return withTasks([](ITaskFolder* root) {
+        BSTR n = SysAllocString(APP);
+        const HRESULT hr = root->DeleteTask(n, 0);
+        SysFreeString(n);
+        return SUCCEEDED(hr);
+    });
+}
+// Ask a running copy to quit and wait until it has. false = it is still there.
+static bool closeRunning() {
+    HWND old = FindWindowW(MAIN_CLASS, nullptr);
+    if (!old) return true;
+    DWORD pid = 0; GetWindowThreadProcessId(old, &pid);
+    HANDLE pr = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    bool gone = false;
+    if (PostMessageW(old, WM_CLOSE, 0, 0)) gone = pr ? WaitForSingleObject(pr, 5000) == WAIT_OBJECT_0 : (Sleep(1500), !IsWindow(old));
+    if (pr) CloseHandle(pr);
+    return gone;
+}
+static std::wstring runningExe() {
+    std::wstring s; DWORD pid = 0;
+    if (HWND w = FindWindowW(MAIN_CLASS, nullptr)) GetWindowThreadProcessId(w, &pid);
+    if (HANDLE pr = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr) {
+        wchar_t b[MAX_PATH]; DWORD n = MAX_PATH;
+        if (QueryFullProcessImageNameW(pr, 0, b, &n)) s = b;
+        CloseHandle(pr);
+    }
+    return s;
+}
+static bool askForAdmin() {                   // shows the Windows permission window; the new process does adminSetup()
+    const std::wstring args = L"/admin-on " + mySid();
+    SHELLEXECUTEINFOW si = {}; si.cbSize = sizeof(si);
+    si.lpVerb = L"runas"; si.lpFile = g_exe; si.lpParameters = args.c_str(); si.nShow = SW_SHOWNORMAL;
+    return ShellExecuteExW(&si) != FALSE;
+}
+static int adminSetup(const std::wstring& sid) {              // runs elevated, only after you clicked Yes
+    const std::wstring target = adminExe(true);
+    const wchar_t* err = nullptr;
+    DWORD v = 1; regGet(REG_APP, L"Autostart", v);
+    if (!isElevated() || sid.compare(0, 2, L"S-") || sid.find_first_not_of(L"S-0123456789") != std::wstring::npos || target.empty()) err = L"Admin rights are needed for this.";
+    else if (!closeRunning()) err = L"The running QuickSnip did not close. Exit it from the tray icon and try again.";
+    else {
+        BOOL ok = !_wcsicmp(target.c_str(), g_exe);
+        for (int i = 0; i < 20 && !ok; i++) if (!(ok = CopyFileW(g_exe, target.c_str(), FALSE))) Sleep(150);
+        if (!ok) err = L"Could not copy QuickSnip to Program Files.";
+        else if (regSet(REG_APP, L"AdminJustEnabled", 1), !taskRegister(target, sid, v != 0)) err = L"Could not create the scheduled task.";
+        else if (!taskRun()) err = L"The scheduled task was created but did not start. Sign out and back in.";
+    }
+    if (err) MessageBoxW(nullptr, (std::wstring(err) + L"\n\nError code: " + hex(g_taskError)).c_str(), APP, MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
+    return err ? 1 : 0;
 }
 
 // ---------------------------------------------------------------- tray icon and main window
@@ -1188,11 +1520,18 @@ static void trayRemove() {
 static void trayMenu() {
     HMENU m = CreatePopupMenu();
     auto item = [&](UINT id, const wchar_t* t, bool chk = false) { AppendMenuW(m, MF_STRING | (chk ? MF_CHECKED : 0), id, t); };
+    if (!g_prtscOk) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"Print Screen is taken by another program!");
     item(ID_SNIP, L"Snip now\tPrint Screen");
+    AppendMenuW(m, MF_STRING | (g_lastSnip.shot.px ? 0 : MF_GRAYED), ID_LAST, L"Reopen last snip\tShift+Print Screen");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     item(ID_ADJUST, L"Show drawing tools after selecting", g_optEdit);
     item(ID_SAVE, L"Also save every snip as PNG", g_optSave);
-    item(ID_FOLDER, L"Open saved snips");
+    std::wstring dir = shortPath(snipFolder()), shown;
+    for (wchar_t c : dir) { shown += c; if (c == L'&') shown += c; }       // menus treat a single & specially
+    item(ID_PICKFOLDER, (L"Choose save folder...  (" + shown + L")").c_str());
+    item(ID_FOLDER, L"Open save folder");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    item(ID_ADMIN, L"Work over Task Manager and admin apps", g_admin);
     item(ID_AUTOSTART, L"Start with Windows", g_optAutostart);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     item(ID_EXIT, L"Exit (Windows gets Print Screen back)");
@@ -1204,53 +1543,93 @@ static void trayMenu() {
     PostMessageW(g_main, WM_NULL, 0, 0);
     DestroyMenu(m);
 }
+static void offerAdmin() {
+    if (MessageBoxW(g_main, L"Should Print Screen also work while Task Manager or another admin program is selected?\n\n"
+                            L"Windows only allows that for programs with admin rights. If you click Yes, Windows asks for your permission, "
+                            L"QuickSnip is copied to Program Files, and a scheduled task starts it with admin rights.\n\n"
+                            L"You can change this later in the tray menu.", APP, MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST) == IDYES && !askForAdmin())
+        showToast(L"Windows permission was not given, so nothing was changed", 3500);
+}
 static void onCommand(UINT id) {
     switch (id) {
+    case ID_LAST: reopenLast(); break;
     case ID_SNIP: SetTimer(g_main, TM_TRAYSNIP, 200, nullptr); break;   // let the menu fade first
     case ID_ADJUST: g_optEdit = !g_optEdit; regSet(REG_APP, L"EditAfterSelect", g_optEdit); break;
     case ID_SAVE:   g_optSave = !g_optSave; regSet(REG_APP, L"SaveToFile", g_optSave); break;
     case ID_FOLDER: ShellExecuteW(nullptr, L"open", snipFolder().c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
-    case ID_AUTOSTART: g_optAutostart = !g_optAutostart; regSet(REG_APP, L"Autostart", g_optAutostart); applyAutostart(); break;
+    case ID_AUTOSTART: g_optAutostart = !g_optAutostart; regSet(REG_APP, L"Autostart", g_optAutostart); applyAutostart();
+        if (g_admin && !taskRegister(g_exe, mySid(), g_optAutostart)) showToast(L"Windows refused to change the startup setting", 3000);
+        break;
+    case ID_PICKFOLDER: std::thread(pickFolder).detach(); break;
+    case ID_ADMIN:
+        if (!g_admin) offerAdmin(); else if (taskDelete()) {
+            g_admin = false; applyAutostart();
+            g_relaunchNormal = true; DestroyWindow(g_main);
+        } else showToast(L"Windows refused to remove the scheduled task", 3000);
+        break;
     case ID_EXIT: givePrintScreenBack(); DestroyWindow(g_main); break;
     case ID_UNINSTALL:
         if (MessageBoxW(g_main, L"Remove QuickSnip and give Print Screen back to Windows?", APP, MB_YESNO | MB_ICONQUESTION) != IDYES) break;
         givePrintScreenBack();
         RegDeleteKeyValueW(HKEY_CURRENT_USER, REG_RUN, APP);
         RegDeleteTreeW(HKEY_CURRENT_USER, REG_APP);
+        if (g_admin) taskDelete();
         MessageBoxW(g_main, (L"Done. The only thing left is this file, which you can delete:\n\n" + std::wstring(g_exe)).c_str(), APP, MB_ICONINFORMATION);
         DestroyWindow(g_main);
         break;
     }
 }
 static void healthCheck() {                   // every 10 s: repair whatever is missing
-    if (!g_prtscOk) g_prtscOk = RegisterHotKey(g_main, HK_PRTSC, MOD_NOREPEAT, VK_SNAPSHOT);
+    static bool told = false;
+    if (!g_prtscOk) {
+        g_prtscOk = RegisterHotKey(g_main, HK_PRTSC, MOD_NOREPEAT, VK_SNAPSHOT);
+        if (!g_prtscOk && !told) { told = true; showToast(L"Print Screen is taken by another program. Close it, or sign out of Windows and back in.", 9000); }
+        else if (g_prtscOk && told) { told = false; showToast(L"Print Screen works now", 2500); }
+    }
+    static bool lastOk = false;
+    if (!lastOk) lastOk = RegisterHotKey(g_main, HK_LAST, MOD_SHIFT | MOD_NOREPEAT, VK_SNAPSHOT);
     if (!g_trayOk) trayAdd();
+}
+// Windows delivers hotkeys ahead of waiting mouse messages. Without this, a quick "let go, Ctrl+C" on a busy PC
+// could be handled as "Ctrl+C, let go" and copy the wrong area.
+static void finishMouseInput() {
+    MSG m;
+    for (int i = 0; i < 500 && g_mode != Mode::Closed && PeekMessageW(&m, g_overlay, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE); i++) DispatchMessageW(&m);
 }
 static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     if (m == g_taskbarCreated && m) { trayAdd(); return 0; }            // Explorer restarted
     switch (m) {
-    case WM_APP_SNIP: onTrigger(); return 0;
+    case WM_APP_SNIP: onTrigger(false); return 0;
     case WM_HOTKEY:
-        if (wp == HK_PRTSC) onTrigger();
+        finishMouseInput();
+        if (wp == HK_PRTSC) onTrigger(true);
         else if (wp == HK_ESC) { if (g_mode != Mode::Closed) escape(); }
         else if (wp == HK_COPY) copyNow();
+        else if (wp == HK_LAST) reopenLast();
         return 0;
     case WM_APP_TRAY:
         if (LOWORD(lp) == WM_LBUTTONUP) onCommand(ID_SNIP);
         else if (LOWORD(lp) == WM_RBUTTONUP) trayMenu();
         return 0;
-    case WM_APP_SAVED:
-        if (!wp) showToast(L"Copied, but the PNG file could not be saved", 3000);
+    case WM_APP_TOAST: {
+        std::wstring* t = (std::wstring*)lp;
+        if (g_mode == Mode::Closed) showToast(*t, (UINT)wp);           // not on top of the next snip
+        delete t;
         return 0;
+    }
     case WM_COMMAND: onCommand(LOWORD(wp)); return 0;
     case WM_TIMER:
         if (wp == TM_HEALTH) healthCheck();
         else if (wp == TM_TOAST) hideToast();
-        else if (wp == TM_TRAYSNIP) { KillTimer(h, TM_TRAYSNIP); if (g_mode == Mode::Closed) onTrigger(); }
+        else if (wp == TM_ASKADMIN) {
+            if (g_mode != Mode::Closed) return 0;              // not in the middle of a snip: try again next tick
+            KillTimer(h, TM_ASKADMIN); regSet(REG_APP, L"AskedAdmin", 1); offerAdmin();
+        }
+        else if (wp == TM_TRAYSNIP) { KillTimer(h, TM_TRAYSNIP); if (g_mode == Mode::Closed) onTrigger(false); }
         return 0;
     case WM_DESTROY:
         closeOverlay(); trayRemove();
-        UnregisterHotKey(h, HK_PRTSC);
+        UnregisterHotKey(h, HK_PRTSC); UnregisterHotKey(h, HK_LAST);
         PostQuitMessage(0);
         return 0;
     }
@@ -1261,15 +1640,31 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
 
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
-    g_inst = inst; g_startTick = GetTickCount64();
+    g_inst = inst;
     GetModuleFileNameW(nullptr, g_exe, MAX_PATH);          // QuickSnip runs from wherever you keep it
     const bool silent = wcsstr(args, L"/run") != nullptr;  // /run = started by Windows at login
 
-    HANDLE mutex = CreateMutexW(nullptr, FALSE, MUTEX_NAME);
-    if (WaitForSingleObject(mutex, 0) == WAIT_TIMEOUT) {   // already running: opening it again = snip now
-        if (!silent) if (HWND w = FindWindowW(MAIN_CLASS, nullptr)) { AllowSetForegroundWindow(ASFW_ANY); PostMessageW(w, WM_APP_SNIP, 0, 0); }
+    if (const wchar_t* a = wcsstr(args, L"/admin-on ")) return adminSetup(a + 10);
+
+    const std::wstring adminPath = adminExe();
+    const bool isAdminCopy = !_wcsicmp(adminPath.c_str(), g_exe);
+    g_admin = isAdminCopy && isElevated();
+
+    // Another copy is running? Same file: take a snip. Different file (you opened a newer download): replace it.
+    const std::wstring other = runningExe();
+    if (!other.empty() && !_wcsicmp(other.c_str(), g_exe)) {
+        if (!silent) { AllowSetForegroundWindow(ASFW_ANY); PostMessageW(FindWindowW(MAIN_CLASS, nullptr), WM_APP_SNIP, 0, 0); }
         return 0;
     }
+    if (!other.empty() && !silent && !_wcsicmp(other.c_str(), adminPath.c_str()) && !isElevated()) {
+        askForAdmin();                                     // updating the admin copy needs your permission
+        return 0;
+    }
+    if (!other.empty() && (silent || !closeRunning())) return 0;
+    if (isAdminCopy && !g_admin && taskRun()) return 0;    // opened by hand: let the task start it with its rights
+
+    HANDLE mutex = CreateMutexW(nullptr, FALSE, MUTEX_NAME);
+    if (!mutex || WaitForSingleObject(mutex, 5000) == WAIT_TIMEOUT) return 0;   // no access = an admin copy is running
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
 
     Gdiplus::GdiplusStartupInput gsi; ULONG_PTR gtok = 0;
@@ -1291,6 +1686,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
                               L"QuickSnipToast", APP, WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, inst, nullptr);
     g_overlay = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"QuickSnipOverlay", APP, WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, inst, nullptr);
     if (!g_main || !g_toast || !g_overlay) { MessageBoxW(nullptr, L"QuickSnip could not start.", APP, MB_ICONERROR); return 1; }
+    if (g_admin)                                           // let normal programs (Explorer) still reach us with these three only
+        for (UINT msg : { (UINT)WM_APP_SNIP, (UINT)WM_APP_TRAY, g_taskbarCreated }) ChangeWindowMessageFilterEx(g_main, msg, MSGFLT_ALLOW, nullptr);
     SetLayeredWindowAttributes(g_toast, 0, 235, LWA_ALPHA);
     g_toastInvisibleToCapture = SetWindowDisplayAffinity(g_toast, WDA_EXCLUDEFROMCAPTURE);   // never appears in your snips
     BOOL noAnim = TRUE;
@@ -1298,13 +1695,30 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
 
     takePrintScreen();
     applyAutostart();
+    // Windows keeps showing the old picture of a replaced exe. After an update, ask it once to load icons again.
+    static const DWORD ICON_VERSION = 160;
+    DWORD seen = 0;
+    if (!regGet(REG_APP, L"IconVersion", seen) || seen != ICON_VERSION) {
+        SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, g_exe, nullptr);
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+        regSet(REG_APP, L"IconVersion", ICON_VERSION);
+    }
     healthCheck();
     SetTimer(g_main, TM_HEALTH, 10 * 1000, nullptr);
-    if (!silent) showToast(L"QuickSnip is ready. Press Print Screen.", 3500);
+    DWORD flag = 0;
+    if (g_admin && regGet(REG_APP, L"AdminJustEnabled", flag)) {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, REG_APP, L"AdminJustEnabled");
+        if (g_prtscOk) showToast(L"Done. Print Screen now works over Task Manager too.", 5000);
+    } else if (g_prtscOk && !silent) showToast(L"QuickSnip is ready. Press Print Screen.", 3500);
+    if (!g_admin && !silent && !regGet(REG_APP, L"AskedAdmin", flag)) SetTimer(g_main, TM_ASKADMIN, 1200, nullptr);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
 
     ReleaseMutex(mutex);
+    if (g_relaunchNormal) {                                // admin mode was switched off: Explorer starts us with normal rights
+        const std::wstring q = L"\"" + std::wstring(g_exe) + L"\"";
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", q.c_str(), nullptr, SW_SHOWNORMAL);
+    }
     ExitProcess(0);
 }
