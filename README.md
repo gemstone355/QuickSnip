@@ -15,9 +15,9 @@ A small, fast replacement for the Windows Snipping Tool. Press Print Screen, dra
 
 ## Lighter than the one it replaces
 
-![Task Manager: Snipping Tool 32.0 MB, QuickSnip 17.7 MB](task-manager.png)
+![Task Manager: Snipping Tool 31.5 MB, QuickSnip 1.2 MB](task-manager.png)
 
-Both just sitting there: Snipping Tool 32.0 MB, QuickSnip 17.7 MB. (It uses more while it holds your last snip, so you can reopen it.)
+Both idle, QuickSnip freshly started: Snipping Tool 31.5 MB, QuickSnip 1.2 MB. After your first snip, QuickSnip also keeps the last screenshot in memory so you can reopen it. That adds about 16 MB with two 1080p monitors, and more on bigger screens. While you are snipping it uses more than that.
 
 ## Install
 
